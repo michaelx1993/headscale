@@ -1,0 +1,9 @@
+FROM alpine:3.21
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata && \
+    mkdir -p /ko-app /etc/headscale /var/lib/headscale /var/run/headscale
+ARG TARGETOS
+ARG TARGETARCH
+COPY ${TARGETOS}_${TARGETARCH}/headscale /ko-app/headscale
+RUN chmod +x /ko-app/headscale && ln -s /ko-app/headscale /usr/local/bin/headscale
+ENTRYPOINT ["/ko-app/headscale"]

@@ -1,0 +1,101 @@
+name: CI Build
+
+on:
+  push:
+    branches:
+      - main
+      - "custom/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run core unit tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -short ./hscontrol/capver/... ./hscontrol/mapper/... ./hscontrol/policy/...
+
+      - name: Cross-compile headscale binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist/linux_amd64 dist/linux_arm64 dist/darwin_arm64
+          GOOS=linux GOARCH=amd64 go build -trimpath -o dist/linux_amd64/headscale ./cmd/headscale
+          GOOS=linux GOARCH=arm64 go build -trimpath -o dist/linux_arm64/headscale ./cmd/headscale
+          GOOS=darwin GOARCH=arm64 go build -trimpath -o dist/darwin_arm64/headscale ./cmd/headscale
+
+      - name: Smoke test linux/amd64 binary
+        run: ./dist/linux_amd64/headscale version
+
+      - name: Upload binary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: headscale-binaries
+          path: |
+            dist/linux_amd64/headscale
+            dist/linux_arm64/headscale
+            dist/darwin_arm64/headscale
+
+      - name: Set up Docker Buildx
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image tags
+        if: github.event_name != 'pull_request'
+        id: meta
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/headscale"
+          REPO=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          SHA_SHORT="${GITHUB_SHA::8}"
+          TAGS="${REPO}:sha-${SHA_SHORT}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAGS="${TAGS},${REPO}:${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAGS="${TAGS},${REPO}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch headscale image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./dist
+          file: ./Dockerfile.ci
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
