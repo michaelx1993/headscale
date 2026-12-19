@@ -1,4 +1,4 @@
-name: CI Build
+name: CI & Release (GHCR Docker)
 
 on:
   push:
@@ -7,21 +7,36 @@ on:
       - "custom/**"
     tags:
       - "v*"
+      - "hs-*"
+      - "custom-*"
+  release:
+    types:
+      - published
   pull_request:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to publish to GHCR (e.g. hs-v0.1.0). Leave empty for normal CI build."
+        required: false
+        type: string
+      update_latest:
+        description: "Also tag as :latest on GHCR when publishing a non-prerelease tag"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: headscale-ci-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'release' && inputs.release_tag == '' }}
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
-  build:
+  build-and-publish:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -53,7 +68,7 @@ jobs:
       - name: Smoke test linux/amd64 binary
         run: ./dist/linux_amd64/headscale version
 
-      - name: Upload binary artifacts
+      - name: Upload CI binary artifacts
         uses: actions/upload-artifact@v4
         with:
           name: headscale-binaries
@@ -61,6 +76,50 @@ jobs:
             dist/linux_amd64/headscale
             dist/linux_arm64/headscale
             dist/darwin_arm64/headscale
+
+      - name: Resolve release & GHCR image metadata
+        if: github.event_name != 'pull_request'
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          UPDATE_LATEST: ${{ inputs.update_latest }}
+          EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/headscale"
+          REPO=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          SHA_SHORT="${GITHUB_SHA::8}"
+
+          REL_TAG=""
+          if [ -n "${INPUT_TAG}" ]; then
+            REL_TAG="${INPUT_TAG}"
+          elif [ "${GITHUB_EVENT_NAME}" = "release" ] && [ -n "${EVENT_RELEASE_TAG}" ]; then
+            REL_TAG="${EVENT_RELEASE_TAG}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            REL_TAG="${GITHUB_REF_NAME}"
+          fi
+
+          TAGS="${REPO}:sha-${SHA_SHORT}"
+          if [ -n "${REL_TAG}" ]; then
+            TAGS="${TAGS},${REPO}:${REL_TAG}"
+            case "${REL_TAG}" in
+              *-alpha*|*-beta*|*-rc*) ;;
+              *)
+                if [ "${UPDATE_LATEST}" != "false" ]; then
+                  TAGS="${TAGS},${REPO}:latest"
+                fi
+                ;;
+            esac
+          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAGS="${TAGS},${REPO}:main,${REPO}:latest"
+          else
+            SAFE_BRANCH=$(echo "${GITHUB_REF_NAME}" | tr '/' '-')
+            TAGS="${TAGS},${REPO}:${SAFE_BRANCH}"
+          fi
+
+          echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Computed tags: ${TAGS}"
 
       - name: Set up Docker Buildx
         if: github.event_name != 'pull_request'
@@ -74,23 +133,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Prepare image tags
+      - name: Build and push multi-arch GHCR Docker image
         if: github.event_name != 'pull_request'
-        id: meta
-        run: |
-          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/headscale"
-          REPO=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
-          SHA_SHORT="${GITHUB_SHA::8}"
-          TAGS="${REPO}:sha-${SHA_SHORT}"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAGS="${TAGS},${REPO}:${GITHUB_REF_NAME}"
-          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
-            TAGS="${TAGS},${REPO}:latest"
-          fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push multi-arch headscale image
-        if: github.event_name != 'pull_request'
+        id: docker_build
         uses: docker/build-push-action@v6
         with:
           context: ./dist
@@ -99,3 +144,39 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Create or update GitHub Release with GHCR image info
+        if: github.event_name != 'pull_request' && steps.meta.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.release_tag }}
+          IMG_REPO: ${{ steps.meta.outputs.repo }}
+          IMG_DIGEST: ${{ steps.docker_build.outputs.digest }}
+        run: |
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## GHCR Docker Image
+
+          \`\`\`bash
+          docker pull ${IMG_REPO}:${REL_TAG}
+          \`\`\`
+
+          - **Image**: \`${IMG_REPO}:${REL_TAG}\`
+          - **Digest**: \`${IMG_REPO}@${IMG_DIGEST}\`
+          - **Platforms**: \`linux/amd64\`, \`linux/arm64\`
+          - **Commit**: \`${GITHUB_SHA}\`
+          EOF
+
+          if gh release view "${REL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${REL_TAG}" --notes-file dist/RELEASE_NOTES.md --repo "${GITHUB_REPOSITORY}"
+          else
+            PRE_FLAG=""
+            case "${REL_TAG}" in
+              *-alpha*|*-beta*|*-rc*) PRE_FLAG="--prerelease" ;;
+            esac
+            gh release create "${REL_TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "${REL_TAG}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              ${PRE_FLAG} \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
