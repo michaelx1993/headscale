@@ -1,4 +1,4 @@
-name: CI & Release (GHCR Docker)
+name: CI & Release (Docker Hub + GHCR)
 
 on:
   push:
@@ -18,11 +18,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional release tag to publish to GHCR (e.g. hs-v0.1.0). Leave empty for normal CI build."
+        description: "Optional release tag to publish to Docker Hub & GHCR (e.g. hs-v0.1.0). Leave empty for normal CI build."
         required: false
         type: string
       update_latest:
-        description: "Also tag as :latest on GHCR when publishing a non-prerelease tag"
+        description: "Also tag as :latest when publishing a non-prerelease tag"
         required: false
         default: true
         type: boolean
@@ -77,16 +77,17 @@ jobs:
             dist/linux_arm64/headscale
             dist/darwin_arm64/headscale
 
-      - name: Resolve release & GHCR image metadata
+      - name: Resolve release & registry image metadata
         if: github.event_name != 'pull_request'
         id: meta
         env:
           INPUT_TAG: ${{ inputs.release_tag }}
           UPDATE_LATEST: ${{ inputs.update_latest }}
           EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HAS_DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
         run: |
-          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/headscale"
-          REPO=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          GHCR_REPO=$(echo "ghcr.io/${GITHUB_REPOSITORY_OWNER}/headscale" | tr '[:upper:]' '[:lower:]')
           SHA_SHORT="${GITHUB_SHA::8}"
 
           REL_TAG=""
@@ -98,25 +99,44 @@ jobs:
             REL_TAG="${GITHUB_REF_NAME}"
           fi
 
-          TAGS="${REPO}:sha-${SHA_SHORT}"
+          TAG_SUFFIXES="sha-${SHA_SHORT}"
           if [ -n "${REL_TAG}" ]; then
-            TAGS="${TAGS},${REPO}:${REL_TAG}"
+            TAG_SUFFIXES="${TAG_SUFFIXES} ${REL_TAG}"
             case "${REL_TAG}" in
               *-alpha*|*-beta*|*-rc*) ;;
               *)
                 if [ "${UPDATE_LATEST}" != "false" ]; then
-                  TAGS="${TAGS},${REPO}:latest"
+                  TAG_SUFFIXES="${TAG_SUFFIXES} latest"
                 fi
                 ;;
             esac
           elif [ "${GITHUB_REF_NAME}" = "main" ]; then
-            TAGS="${TAGS},${REPO}:main,${REPO}:latest"
+            TAG_SUFFIXES="${TAG_SUFFIXES} main latest"
           else
             SAFE_BRANCH=$(echo "${GITHUB_REF_NAME}" | tr '/' '-')
-            TAGS="${TAGS},${REPO}:${SAFE_BRANCH}"
+            TAG_SUFFIXES="${TAG_SUFFIXES} ${SAFE_BRANCH}"
           fi
 
-          echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
+          REPOS="${GHCR_REPO}"
+          DH_REPO=""
+          if [ "${HAS_DH_TOKEN}" = "true" ] && [ -n "${DH_USER}" ]; then
+            DH_REPO=$(echo "${DH_USER}/headscale" | tr '[:upper:]' '[:lower:]')
+            REPOS="${REPOS} ${DH_REPO}"
+          fi
+
+          TAGS=""
+          for repo in ${REPOS}; do
+            for sfx in ${TAG_SUFFIXES}; do
+              if [ -z "${TAGS}" ]; then
+                TAGS="${repo}:${sfx}"
+              else
+                TAGS="${TAGS},${repo}:${sfx}"
+              fi
+            done
+          done
+
+          echo "ghcr_repo=${GHCR_REPO}" >> "$GITHUB_OUTPUT"
+          echo "dh_repo=${DH_REPO}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "Computed tags: ${TAGS}"
@@ -133,7 +153,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-arch GHCR Docker image
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request' && steps.meta.outputs.dh_repo != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push multi-arch Docker images (Docker Hub + GHCR)
         if: github.event_name != 'pull_request'
         id: docker_build
         uses: docker/build-push-action@v6
@@ -145,26 +172,36 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
-      - name: Create or update GitHub Release with GHCR image info
+      - name: Create or update GitHub Release with Docker Hub & GHCR image info
         if: github.event_name != 'pull_request' && steps.meta.outputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REL_TAG: ${{ steps.meta.outputs.release_tag }}
-          IMG_REPO: ${{ steps.meta.outputs.repo }}
+          GHCR_REPO: ${{ steps.meta.outputs.ghcr_repo }}
+          DH_REPO: ${{ steps.meta.outputs.dh_repo }}
           IMG_DIGEST: ${{ steps.docker_build.outputs.digest }}
         run: |
-          cat > dist/RELEASE_NOTES.md <<EOF
-          ## GHCR Docker Image
-
-          \`\`\`bash
-          docker pull ${IMG_REPO}:${REL_TAG}
-          \`\`\`
-
-          - **Image**: \`${IMG_REPO}:${REL_TAG}\`
-          - **Digest**: \`${IMG_REPO}@${IMG_DIGEST}\`
-          - **Platforms**: \`linux/amd64\`, \`linux/arm64\`
-          - **Commit**: \`${GITHUB_SHA}\`
-          EOF
+          {
+            echo "## Container Images (\`${REL_TAG}\`)"
+            echo ""
+            if [ -n "${DH_REPO}" ]; then
+              echo "### Docker Hub"
+              echo "\`\`\`bash"
+              echo "docker pull ${DH_REPO}:${REL_TAG}"
+              echo "\`\`\`"
+              echo "- **Image**: \`${DH_REPO}:${REL_TAG}\`"
+              echo "- **Digest**: \`${DH_REPO}@${IMG_DIGEST}\`"
+              echo ""
+            fi
+            echo "### GHCR"
+            echo "\`\`\`bash"
+            echo "docker pull ${GHCR_REPO}:${REL_TAG}"
+            echo "\`\`\`"
+            echo "- **Image**: \`${GHCR_REPO}:${REL_TAG}\`"
+            echo "- **Digest**: \`${GHCR_REPO}@${IMG_DIGEST}\`"
+            echo "- **Platforms**: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+          } > dist/RELEASE_NOTES.md
 
           if gh release view "${REL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release edit "${REL_TAG}" --notes-file dist/RELEASE_NOTES.md --repo "${GITHUB_REPOSITORY}"
